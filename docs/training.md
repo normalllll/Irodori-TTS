@@ -483,9 +483,9 @@ the `checkpoint_best_val_loss_*` files; earlier periodic checkpoints have been d
 
 `--resume` restores the weights, the optimizer and schedule state, the step counter and the
 position in the data, including the middle of an epoch. Use the config of the original run.
-The model sizes, the `sampling` section and `length_repeat` must be unchanged. The state of
-the random number generators is not stored, so the noise and dropout drawn after a resume
-differ from what an uninterrupted run would have drawn.
+The model sizes, the `sampling` section and `length_repeat` must be unchanged. The torch
+generator states are restored as well, so a resumed run draws the same noise and dropout as an
+uninterrupted one, given the same number of processes and the same kind of device.
 
 A LoRA run is resumed from its checkpoint directory:
 

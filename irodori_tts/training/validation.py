@@ -29,8 +29,10 @@ def run_validation(
     mode. Batch means are weighted by batch size.
 
     The pass draws timesteps, noise and condition dropout from the same global generator
-    as training, so it advances the random stream of the run. The model is returned to
-    training mode if it was in it.
+    as training and puts the generator back, so that the training stream does not depend on
+    when validation runs; a run resumed from a checkpoint saved just before a validation
+    pass continues like one that was not interrupted. The model is returned to training
+    mode if it was in it.
     """
     was_training = model.training
     model.eval()
@@ -46,7 +48,8 @@ def run_validation(
         dtype=torch.float64,
     )
 
-    with torch.no_grad():
+    cuda_devices = [ctx.device] if ctx.device.type == "cuda" else []
+    with torch.no_grad(), torch.random.fork_rng(devices=cuda_devices):
         for batch in loader:
             out = training_step(model, batch, ctx, validation=True)
             weight = float(out.batch["num_frames"].shape[0])

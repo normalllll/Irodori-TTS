@@ -93,7 +93,7 @@ class TrainRunTests(unittest.TestCase):
         save_word_tokenizer(self.root / "tokenizer")
         save_tiny_backbone(self.root / "tokenizer", vocab_size=4)
         rows = []
-        for index, frames in enumerate((30, 50, 90, 120)):
+        for index, frames in enumerate((30, 50, 90, 120, 60, 80)):
             torch.save(torch.randn(frames, 4), self.root / f"{index}.pt")
             rows.append({"text": "hello world", "latent_path": f"{index}.pt", "num_frames": frames})
         manifest = self.root / "manifest.jsonl"
@@ -157,6 +157,28 @@ class TrainRunTests(unittest.TestCase):
             str(output / "checkpoint_0000001.pt"),
         )
         self.assertEqual(self.load(output / "checkpoint_final.pt")["step"], 5)
+
+    def test_resumed_run_matches_an_uninterrupted_one(self):
+        # The checkpoint resumed from is in the middle of an epoch (two steps each),
+        # validation runs right after it, and a further epoch follows.
+        options = ("--valid-ratio", "0.34", "--valid-every", "3", "--save-every", "3")
+        text = self.config.read_text(encoding="utf-8")
+        for length_buckets in (False, True):
+            with self.subTest(length_buckets=length_buckets):
+                config = yaml.safe_load(text)
+                config["train"]["length_bucket_enabled"] = length_buckets
+                self.config.write_text(yaml.safe_dump(config), encoding="utf-8")
+                whole = self.run_training(f"whole-{length_buckets}", *options)
+                resumed = self.run_training(
+                    f"resumed-{length_buckets}",
+                    *options,
+                    "--resume",
+                    str(whole / "checkpoint_0000003.pt"),
+                )
+                expected = self.load(whole / "checkpoint_final.pt")["model"]
+                actual = self.load(resumed / "checkpoint_final.pt")["model"]
+                for name, value in expected.items():
+                    self.assertTrue(torch.equal(value, actual[name]), name)
 
     def test_events_follow_the_run(self):
         stop = self.root / "stop"

@@ -198,6 +198,8 @@ class Trainer:
         # Position of the last trained batch within its epoch.
         self.epoch_step = start.epoch_step
         self._start = start
+        # State for the loader's generator, until the interrupted epoch has its iterator.
+        self._loader_generator_state = start.loader_generator_state
         self._micro_steps = 0
         self._accumulator = _StepValues.zeros(device)
         # Statistics since the last logged step, on this rank.
@@ -244,6 +246,7 @@ class Trainer:
                 self.data.train_sampler.set_epoch(self.sampler_epoch)
             self.epoch = next_sampler_epoch = self.sampler_epoch + 1
             for raw_epoch_step, batch in enumerate(self.train_batches, start=1):
+                self._restore_loader_generator()
                 self.epoch_step = raw_epoch_step + epoch_step_offset
                 if not self._micro_step(batch):
                     continue
@@ -261,12 +264,24 @@ class Trainer:
                     self._save_stop_checkpoint()
                     return
                 step_started = time.perf_counter()
+            # The interrupted epoch may have had no batch left.
+            self._restore_loader_generator()
             mid_epoch_resume = False
             epoch_step_offset = 0
 
+        # A run resumed at max_steps starts no epoch.
+        self._restore_loader_generator()
         if self._validation_enabled and self.step % train_cfg.valid_every != 0:
             self._validate("valid final step")
         self._save_final_checkpoint()
+
+    def _restore_loader_generator(self) -> None:
+        """Hand the resumed generator state to the loader, once. The iterator of the
+        interrupted epoch replays that epoch's order from the loader state; the generator
+        as it was left orders the epochs after it."""
+        if self._loader_generator_state is not None:
+            self.data.loader.generator.set_state(self._loader_generator_state)
+            self._loader_generator_state = None
 
     def _micro_step(self, batch: dict) -> bool:
         """Forward and backward of one micro-batch. Returns whether it completes the
@@ -389,6 +404,8 @@ class Trainer:
             epoch=self.epoch,
             sampler_epoch=self.sampler_epoch,
             epoch_step=self.epoch_step,
+            device=self.dist_ctx.device,
+            loader_generator=self.data.loader.generator,
         )
         return dataloader_state, runtime_state
 

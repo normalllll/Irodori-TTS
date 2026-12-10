@@ -464,7 +464,11 @@ def build_training_data(
     )
 
     train_sampler = None
-    train_loader_generator = None
+    # The loader draws a worker seed from its generator each time it starts an iterator,
+    # which a resumed run does in the middle of an epoch. Its own generator keeps that
+    # draw out of the training stream; it also shuffles when there is no sampler.
+    train_loader_generator = torch.Generator()
+    train_loader_generator.manual_seed(int(train_cfg.seed))
     if train_cfg.length_bucket_enabled:
         train_sampler = _build_length_grouped_sampler(
             train_dataset, train_cfg, dist_ctx, drop_last=drop_last
@@ -478,9 +482,6 @@ def build_training_data(
             seed=train_cfg.seed,
             drop_last=drop_last,
         )
-    elif train_sampler is None:
-        train_loader_generator = torch.Generator()
-        train_loader_generator.manual_seed(int(train_cfg.seed))
 
     dataloader_common_kwargs = {
         "batch_size": train_cfg.batch_size,

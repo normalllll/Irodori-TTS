@@ -203,14 +203,38 @@ def _publish_directory(target: Path, write: Callable[[Path], None], *, step: int
     shutil.rmtree(previous, ignore_errors=True)
 
 
+def _rng_state(device: torch.device) -> dict[str, torch.Tensor]:
+    state = {"torch": torch.get_rng_state()}
+    if device.type == "cuda":
+        state["cuda"] = torch.cuda.get_rng_state(device)
+    return state
+
+
+def restore_rng_state(state: dict[str, torch.Tensor], device: torch.device) -> None:
+    """Put back the generator states that training draws from, as stored for one rank by
+    :func:`runtime_state_for_checkpoint`."""
+    torch.set_rng_state(state["torch"].cpu())
+    if device.type == "cuda" and "cuda" in state:
+        torch.cuda.set_rng_state(state["cuda"].cpu(), device)
+
+
 def runtime_state_for_checkpoint(
-    *, epoch: int, sampler_epoch: int, epoch_step: int, cumulative_target_frames=None
-) -> dict[str, int]:
+    *,
+    epoch: int,
+    sampler_epoch: int,
+    epoch_step: int,
+    cumulative_target_frames=None,
+    device: torch.device | None = None,
+    loader_generator: torch.Generator | None = None,
+) -> dict:
     """Loop counters stored next to the dataloader state: the number of epochs the loop
     has started (``epoch``), the sampler epoch to restore (``sampler_epoch``: the one in
     progress) and the batches of it already trained (``epoch_step``).
     ``cumulative_target_frames`` is this rank's count; the stored value is the sum over
-    ranks."""
+    ranks. With ``device``, the torch generator states of every rank are stored too
+    (noise, timesteps and dropout are drawn from them; the dataset seeds its own draws),
+    and with ``loader_generator`` the state of the training loader's generator, which
+    orders the coming epochs when the loader shuffles by itself. Collective with DDP."""
     result = {
         "epoch": int(epoch),
         "sampler_epoch": int(sampler_epoch),
@@ -221,6 +245,15 @@ def runtime_state_for_checkpoint(
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(total)
         result["cumulative_target_frames"] = int(total.item())
+    if device is not None:
+        state = _rng_state(device)
+        if loader_generator is not None:
+            state["loader"] = loader_generator.get_state()
+        rng_states = [state]
+        if dist.is_available() and dist.is_initialized():
+            rng_states = [None] * dist.get_world_size()
+            dist.all_gather_object(rng_states, state)
+        result["rng_states"] = rng_states
     return result
 
 

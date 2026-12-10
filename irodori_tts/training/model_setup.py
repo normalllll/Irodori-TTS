@@ -41,7 +41,7 @@ from irodori_tts.training.checkpoint_init import (
     apply_base_initialization,
     resolve_special_token_init,
 )
-from irodori_tts.training.checkpoints import RUNTIME_STATE_KEY
+from irodori_tts.training.checkpoints import RUNTIME_STATE_KEY, restore_rng_state
 from irodori_tts.training.cli import ResumeCheckpoint, RunConfig
 from irodori_tts.training.data import TrainingData, select_dataloader_state_for_rank
 from irodori_tts.training.distributed import DistributedContext
@@ -75,6 +75,8 @@ class ResumePosition:
     # Batches of that epoch already trained; nonzero only with a restored loader position.
     epoch_step: int = 0
     loader_state_restored: bool = False
+    # State of the training loader's generator to continue with, if the checkpoint has it.
+    loader_generator_state: torch.Tensor | None = None
     # This rank's share of the target frames seen so far.
     cumulative_target_frames: float = 0.0
 
@@ -441,7 +443,8 @@ def restore_resume_state(
     train_cfg: TrainConfig,
     dist_ctx: DistributedContext,
 ) -> ResumePosition:
-    """Load weights, optimizer, scheduler and loader position from the resume checkpoint.
+    """Load weights, optimizer, scheduler, loader position and torch generator states from
+    the resume checkpoint.
 
     The window sampling and ``length_repeat`` must be those of the checkpoint: the stored
     loader position counts reads of that dataset. A LoRA run has already loaded its
@@ -486,6 +489,16 @@ def restore_resume_state(
         position.loader_state_restored = True
         if isinstance(runtime_state, dict):
             position.epoch_step = int(runtime_state.get("epoch_step", 0))
+    rng_states = runtime_state.get("rng_states") if isinstance(runtime_state, dict) else None
+    if rng_states is not None and len(rng_states) == dist_ctx.world_size:
+        restore_rng_state(rng_states[dist_ctx.rank], dist_ctx.device)
+        if position.loader_state_restored:
+            position.loader_generator_state = rng_states[dist_ctx.rank].get("loader")
+    elif dist_ctx.is_main_process:
+        print(
+            "warning: resume checkpoint has no random state for these ranks; noise and "
+            "dropout will differ from those of an uninterrupted run."
+        )
     if dist_ctx.is_main_process:
         print(f"Resumed from step={position.step}")
         if dataloader_state is None:
