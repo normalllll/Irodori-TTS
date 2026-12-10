@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +118,20 @@ class Trainer:
     and checkpoint.
 
     With DDP every rank runs the loop; only the main process logs and writes files.
+
+    ``event_callback(name, values)``, if given, is called on the main process as the run
+    goes on:
+
+    - ``running`` (``step``, ``total``): training starts after ``step`` of ``total`` steps;
+    - ``progress`` (``step``, ``total``, ``loss``, ``lr``, ``samples_per_second``): after
+      every optimizer step; the loss is the mean over the ranks, the rate counts the
+      samples of all ranks and leaves out checkpoints and validation;
+    - ``saving`` (``step``) and ``saved`` (``step``, ``checkpoint``): around every
+      checkpoint written, ``checkpoint`` being its path;
+    - ``stopped`` (``step``, ``checkpoint``): the stop file ended the run.
+
+    With DDP the callback must be given on every rank or on none, since reducing the loss
+    of a step takes all of them.
     """
 
     def __init__(
@@ -134,6 +150,7 @@ class Trainer:
         progress: TrainProgress,
         wandb_run=None,
         stop_file: Path | None = None,
+        event_callback: Callable[[str, dict], None] | None = None,
     ) -> None:
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
@@ -150,6 +167,9 @@ class Trainer:
         self.progress = progress
         self.wandb_run = wandb_run
         self.stop_file = stop_file
+        self.event_callback = event_callback
+        # Samples this rank has trained in the current optimizer step.
+        self._step_samples = 0
 
         device = dist_ctx.device
         self.step_ctx = StepContext(
@@ -190,6 +210,10 @@ class Trainer:
         self._cumulative_target_frames = torch.zeros((), device=device, dtype=torch.float64)
         self._cumulative_target_frames.fill_(start.cumulative_target_frames)
 
+    def _emit(self, name: str, **values) -> None:
+        if self.event_callback is not None and self.dist_ctx.is_main_process:
+            self.event_callback(name, values)
+
     @property
     def _validation_enabled(self) -> bool:
         return self.data.valid_loader is not None and self.train_cfg.valid_every > 0
@@ -205,6 +229,8 @@ class Trainer:
             # Ensure the very first optimizer step uses warmup-scaled LR.
             self.scheduler.step()
         self.optimizer.zero_grad(set_to_none=True)
+        self._emit("running", step=self.step, total=train_cfg.max_steps)
+        step_started = time.perf_counter()
 
         # A restored loader continues its epoch: the sampler already holds that epoch's
         # order, and the batch count goes on from the stored position.
@@ -222,6 +248,7 @@ class Trainer:
                 if not self._micro_step(batch):
                     continue
                 step_values = self._optimizer_step()
+                self._report_progress(step_values, step_started)
                 if self.step % train_cfg.log_every == 0:
                     self._log_step(step_values)
                 if train_cfg.save_every > 0 and self.step % train_cfg.save_every == 0:
@@ -233,6 +260,7 @@ class Trainer:
                 if self._stop_requested():
                     self._save_stop_checkpoint()
                     return
+                step_started = time.perf_counter()
             mid_epoch_resume = False
             epoch_step_offset = 0
 
@@ -254,6 +282,7 @@ class Trainer:
             out = training_step(self.model, batch, self.step_ctx)
             (out.loss / float(self.accum_steps)).backward()
         self._accumulator.add(out)
+        self._step_samples += out.batch["num_frames"].shape[0]
 
         self._condition_usage_totals += condition_usage_totals(out.batch)
         if not self.step_ctx.duration_only:
@@ -274,6 +303,25 @@ class Trainer:
         self.step += 1
         self.progress.update(self.step)
         return step_values
+
+    def _report_progress(self, step_values: _StepValues, step_started: float) -> None:
+        """Send the ``progress`` event of an optimizer step. Collective with DDP."""
+        samples = self._step_samples * self.dist_ctx.world_size
+        self._step_samples = 0
+        if self.event_callback is None:
+            return
+        # Reading the loss waits for the device, so the clock is stopped after it.
+        loss = reduce_mean(
+            step_values.loss, self.dist_ctx.world_size, self.dist_ctx.distributed
+        ).item()
+        self._emit(
+            "progress",
+            step=self.step,
+            total=self.train_cfg.max_steps,
+            loss=loss,
+            lr=current_lr(self.optimizer),
+            samples_per_second=samples / max(time.perf_counter() - step_started, 1e-9),
+        )
 
     def _log_step(self, step_values: _StepValues) -> None:
         """Reduce the step's values over the ranks and report them. Every rank takes part
@@ -345,6 +393,7 @@ class Trainer:
         return dataloader_state, runtime_state
 
     def _save_checkpoint(self, path: Path, dataloader_state, runtime_state) -> None:
+        self._emit("saving", step=self.step)
         save_checkpoint(
             path,
             self.raw_model,
@@ -357,6 +406,7 @@ class Trainer:
             dataloader_state=dataloader_state,
             runtime_state=runtime_state,
         )
+        self._emit("saved", step=self.step, checkpoint=str(path))
 
     def _save_periodic_checkpoint(self) -> None:
         dataloader_state, runtime_state = self._resume_state()
@@ -418,6 +468,7 @@ class Trainer:
         if self.wandb_run is not None:
             self.wandb_run.summary["train/final_step"] = self.step
         self.progress.write(f"Stop file found at step={self.step}; saved {path.name}.")
+        self._emit("stopped", step=self.step, checkpoint=str(path))
 
     def _save_final_checkpoint(self) -> None:
         dataloader_state, runtime_state = self._resume_state()

@@ -158,6 +158,50 @@ class TrainRunTests(unittest.TestCase):
         )
         self.assertEqual(self.load(output / "checkpoint_final.pt")["step"], 5)
 
+    def test_events_follow_the_run(self):
+        stop = self.root / "stop"
+        events = []
+
+        def callback(name, values):
+            events.append((name, values))
+            if name == "progress" and values["step"] == 3:
+                stop.touch()
+
+        output = self.run_training(
+            "events",
+            "--save-every",
+            "2",
+            "--stop-file",
+            str(stop),
+            event_callback=callback,
+        )
+        self.assertEqual(
+            [(name, values["step"]) for name, values in events],
+            [
+                ("running", 0),
+                ("progress", 1),
+                ("progress", 2),
+                ("saving", 2),
+                ("saved", 2),
+                ("progress", 3),
+                ("saving", 3),
+                ("saved", 3),
+                ("stopped", 3),
+            ],
+        )
+        self.assertEqual(events[0][1], {"step": 0, "total": 5})
+        progress = events[1][1]
+        self.assertEqual(set(progress), {"step", "total", "loss", "lr", "samples_per_second"})
+        self.assertEqual(progress["total"], 5)
+        self.assertGreater(progress["loss"], 0)
+        self.assertGreater(progress["lr"], 0)
+        self.assertGreater(progress["samples_per_second"], 0)
+        periodic = str(output / "checkpoint_0000002.pt")
+        stopped = str(output / "checkpoint_0000003.pt")
+        self.assertEqual(events[4][1], {"step": 2, "checkpoint": periodic})
+        self.assertEqual(events[7][1], {"step": 3, "checkpoint": stopped})
+        self.assertEqual(events[8][1], {"step": 3, "checkpoint": stopped})
+
 
 class LoaderStateTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import random
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -84,7 +85,10 @@ def progress_description(train_cfg: TrainConfig) -> str:
 
 
 def run_training(
-    args: argparse.Namespace, dist_ctx: DistributedContext, cleanup: contextlib.ExitStack
+    args: argparse.Namespace,
+    dist_ctx: DistributedContext,
+    cleanup: contextlib.ExitStack,
+    event_callback: Callable[[str, dict], None] | None = None,
 ) -> None:
     """Run the training that ``args`` describes on this process. What it opens (the W&B
     run, the progress bar) is registered with ``cleanup``."""
@@ -175,6 +179,7 @@ def run_training(
         progress=progress,
         wandb_run=wandb_run,
         stop_file=None if args.stop_file is None else Path(args.stop_file),
+        event_callback=event_callback,
     ).train()
 
 
@@ -183,7 +188,13 @@ def _destroy_process_group() -> None:
         dist.destroy_process_group()
 
 
-def main() -> None:
+def main(*, event_callback: Callable[[str, dict], None] | None = None) -> None:
+    """Run the training described by ``sys.argv``.
+
+    An application that embeds the trainer can follow the run through
+    ``event_callback(name, values)``; the events are listed in
+    :class:`irodori_tts.training.loop.Trainer`.
+    """
     args = parse_args()
     dist_ctx: DistributedContext = setup_distributed(args.device)
     # Closes what the run opened, in reverse order, whether it finishes or fails, during
@@ -191,7 +202,7 @@ def main() -> None:
     with contextlib.ExitStack() as cleanup:
         if dist_ctx.distributed:
             cleanup.callback(_destroy_process_group)
-        run_training(args, dist_ctx, cleanup)
+        run_training(args, dist_ctx, cleanup, event_callback)
 
 
 if __name__ == "__main__":

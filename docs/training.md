@@ -509,6 +509,20 @@ normally without the final validation pass or `checkpoint_final`. Create the fil
 run, and delete it before resuming with the same option. A Speaker Inversion run saves its
 embedding, but cannot be resumed.
 
+### Following a run from Python
+
+An application that runs training in its own process can call `train.main(event_callback=...)`
+with the command line in `sys.argv`. The callback receives an event name and a dictionary on
+the main process:
+
+| Event | Values | Sent |
+| --- | --- | --- |
+| `running` | `step`, `total` | once, when training starts |
+| `progress` | `step`, `total`, `loss`, `lr`, `samples_per_second` | after every optimizer step |
+| `saving` | `step` | before a checkpoint is written |
+| `saved` | `step`, `checkpoint` (path) | after a checkpoint is written |
+| `stopped` | `step`, `checkpoint` (path) | when the stop file ended the run |
+
 ### Multiple GPUs
 
 Launch one process per GPU with `torchrun`:
