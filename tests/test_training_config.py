@@ -104,7 +104,7 @@ OPTION_REQUIREMENTS = {
 }
 
 
-RUN_OPTIONS = {"config", "device", "resume", "init_checkpoint"}
+RUN_OPTIONS = {"config", "device", "resume", "stop_file", "init_checkpoint"}
 
 
 class _Resolved(Exception):

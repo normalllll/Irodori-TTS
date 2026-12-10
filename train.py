@@ -174,6 +174,7 @@ def run_training(
         start=start,
         progress=progress,
         wandb_run=wandb_run,
+        stop_file=None if args.stop_file is None else Path(args.stop_file),
     ).train()
 
 

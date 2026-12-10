@@ -501,6 +501,14 @@ The base model is reloaded from the path recorded in the adapter. If it has move
 `--init-checkpoint path/to/Irodori-TTS-v5-Small/model.safetensors`; this is the only case
 in which `--resume` and `--init-checkpoint` are combined.
 
+### Stopping early
+
+With `--stop-file PATH`, a run ends after the first optimizer step at which `PATH` exists. It
+saves the periodic checkpoint of that step, which `--resume` continues from, and exits
+normally without the final validation pass or `checkpoint_final`. Create the file to stop the
+run, and delete it before resuming with the same option. A Speaker Inversion run saves its
+embedding, but cannot be resumed.
+
 ### Multiple GPUs
 
 Launch one process per GPU with `torchrun`:

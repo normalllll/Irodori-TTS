@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 
 from irodori_tts.config import ModelConfig, TrainConfig
 from irodori_tts.optim import current_lr, current_pretrained_text_encoder_lr
@@ -110,6 +111,10 @@ class Trainer:
     Training ends with a validation pass, unless the last step just had one, and the final
     checkpoint.
 
+    With a ``stop_file``, the run also ends after the first step at which that file exists:
+    it saves a checkpoint of the step, as the periodic ones, and skips the final validation
+    and checkpoint.
+
     With DDP every rank runs the loop; only the main process logs and writes files.
     """
 
@@ -128,6 +133,7 @@ class Trainer:
         start: ResumePosition,
         progress: TrainProgress,
         wandb_run=None,
+        stop_file: Path | None = None,
     ) -> None:
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
@@ -143,6 +149,7 @@ class Trainer:
         self.retention = retention
         self.progress = progress
         self.wandb_run = wandb_run
+        self.stop_file = stop_file
 
         device = dist_ctx.device
         self.step_ctx = StepContext(
@@ -189,7 +196,7 @@ class Trainer:
 
     def train(self) -> None:
         """Train until ``max_steps``, then validate once more if due and save the final
-        checkpoint."""
+        checkpoint. A stop requested through ``stop_file`` ends the run earlier."""
         train_cfg = self.train_cfg
         self.model.train()
         if self.teacher is not None:
@@ -223,6 +230,9 @@ class Trainer:
                     self._validate("valid step")
                 if self.step >= train_cfg.max_steps:
                     break
+                if self._stop_requested():
+                    self._save_stop_checkpoint()
+                    return
             mid_epoch_resume = False
             epoch_step_offset = 0
 
@@ -387,6 +397,27 @@ class Trainer:
             self.progress.write(
                 f"saved best val checkpoint: {best_path.name} (loss={val_loss:.6f})"
             )
+
+    def _stop_requested(self) -> bool:
+        """Whether the stop file exists. Collective with DDP, so that every rank stops at
+        the same step even if the file appears while they look."""
+        if self.stop_file is None:
+            return False
+        requested = torch.tensor(int(self.stop_file.exists()), device=self.dist_ctx.device)
+        if self.dist_ctx.distributed:
+            dist.all_reduce(requested, op=dist.ReduceOp.MAX)
+        return bool(requested.item())
+
+    def _save_stop_checkpoint(self) -> None:
+        dataloader_state, runtime_state = self._resume_state()
+        if not self.dist_ctx.is_main_process:
+            return
+        path = periodic_checkpoint_path(self.output_dir, self.step, self.train_cfg)
+        self._save_checkpoint(path, dataloader_state, runtime_state)
+        self.retention.prune_periodic()
+        if self.wandb_run is not None:
+            self.wandb_run.summary["train/final_step"] = self.step
+        self.progress.write(f"Stop file found at step={self.step}; saved {path.name}.")
 
     def _save_final_checkpoint(self) -> None:
         dataloader_state, runtime_state = self._resume_state()

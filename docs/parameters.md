@@ -135,6 +135,7 @@ is not given leaves the config value unchanged. Boolean options come in pairs (`
 | `--config` | (required) | Required. The config file: YAML with the `model`, `train` and `sampling` sections (or the `config.json` a run wrote). |
 | `--device` | `cuda` | Training device. Defaults to `cuda` when available, else `cpu`. Under `torchrun`, `cuda` gives each process its own GPU and `cpu` uses the Gloo backend. |
 | `--resume` | - | Continue a run from a training checkpoint: a `.pt` file, or a LoRA checkpoint directory. Restores weights, optimizer, schedule, step and data position. |
+| `--stop-file` | - | Path of a stop request. Once the file exists, the run saves a checkpoint after the optimizer step in progress and exits; `--resume` continues from it. Without the option no file is looked for. |
 | `--init-checkpoint` | - | Start a new run from the weights of a checkpoint (`.pt` or `.safetensors`): a v5 checkpoint, or the published v4.1 weights for RF training. Optimizer and step start fresh. |
 
 ### Run and data

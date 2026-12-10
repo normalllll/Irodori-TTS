@@ -2,11 +2,21 @@
 checkpoints.
 """
 
+import json
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
 
 import torch
+import yaml
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+import train
 from irodori_tts.config import TrainConfig
 from irodori_tts.lora import apply_lora
 from irodori_tts.model import TextToLatentRFDiT
@@ -14,7 +24,7 @@ from irodori_tts.training.data import CudaPrefetchLoader, collect_dataloader_sta
 from irodori_tts.training.freezing import apply_train_mode_freeze
 from irodori_tts.training.step import StepContext
 from irodori_tts.training.validation import run_validation
-from tests.support import batch, tiny_config, tiny_model
+from tests.support import batch, save_tiny_backbone, save_word_tokenizer, tiny_config, tiny_model
 
 
 class TrainModeTests(unittest.TestCase):
@@ -70,6 +80,83 @@ class TrainModeTests(unittest.TestCase):
         wrapped.set_train_mode("duration_only")
         self.assertEqual(wrapped.base_model.model._train_mode, "duration_only")
         self.assertNotIn("_train_mode", vars(wrapped))
+
+
+class TrainRunTests(unittest.TestCase):
+    """Short train.py runs of a tiny model on the CPU, in this process."""
+
+    def setUp(self):
+        torch.set_num_threads(2)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        save_word_tokenizer(self.root / "tokenizer")
+        save_tiny_backbone(self.root / "tokenizer", vocab_size=4)
+        rows = []
+        for index, frames in enumerate((30, 50, 90, 120)):
+            torch.save(torch.randn(frames, 4), self.root / f"{index}.pt")
+            rows.append({"text": "hello world", "latent_path": f"{index}.pt", "num_frames": frames})
+        manifest = self.root / "manifest.jsonl"
+        manifest.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+        model = tiny_config(
+            text_tokenizer_repo=str(self.root / "tokenizer"),
+            text_vocab_size=4,
+            text_add_bos=False,
+            text_special_tokens=[],
+        )
+        self.config = self.root / "config.yaml"
+        self.config.write_text(
+            yaml.safe_dump(
+                {
+                    "model": asdict(model),
+                    "train": {
+                        "manifest_path": str(manifest),
+                        "batch_size": 2,
+                        "num_workers": 0,
+                        "max_steps": 5,
+                        "save_every": 0,
+                        "log_every": 100,
+                        "precision": "fp32",
+                        "progress": False,
+                        "optimizer": "adamw",
+                    },
+                    "sampling": {"max_clip_frames": 120, "max_prefix_frames": 30},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def run_training(self, name, *options, **kwargs):
+        argv = ["train.py", "--config", str(self.config), "--device", "cpu"]
+        argv += ["--output-dir", str(self.root / name), *options]
+        with (
+            patch.object(sys, "argv", argv),
+            redirect_stdout(StringIO()),
+            redirect_stderr(StringIO()),
+        ):
+            train.main(**kwargs)
+        return self.root / name
+
+    def load(self, path):
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+    def test_stop_file_ends_the_run_with_a_checkpoint_that_resumes(self):
+        stop = self.root / "stop"
+        stop.touch()
+        output = self.run_training("stopped", "--stop-file", str(stop))
+        self.assertEqual(
+            sorted(path.name for path in output.glob("checkpoint_*")), ["checkpoint_0000001.pt"]
+        )
+        self.assertEqual(self.load(output / "checkpoint_0000001.pt")["step"], 1)
+        stop.unlink()
+        self.run_training(
+            "stopped",
+            "--stop-file",
+            str(stop),
+            "--resume",
+            str(output / "checkpoint_0000001.pt"),
+        )
+        self.assertEqual(self.load(output / "checkpoint_final.pt")["step"], 5)
 
 
 class LoaderStateTests(unittest.TestCase):

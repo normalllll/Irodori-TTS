@@ -42,7 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
         # An abbreviation or a misspelt option must not silently select another option.
         allow_abbrev=False,
         epilog=(
-            "Except for --config, --device, --resume and --init-checkpoint, an option overrides "
+            "Except for --config, --device, --resume, --stop-file and --init-checkpoint, an option "
+            "overrides "
             "one key of the `train` section of the config (the key of the same name; --lr: "
             "learning_rate, --manifest: manifest_path, --tf32: allow_tf32, --progress-all: "
             "progress_all_ranks, --speaker-inversion / --lora / --wandb: *_enabled). "
@@ -59,6 +60,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         default=None,
         help="Resume full training state from a training checkpoint (.pt or LoRA checkpoint dir).",
+    )
+    parser.add_argument(
+        "--stop-file",
+        default=None,
+        help=(
+            "Save a checkpoint and exit once this file exists; --resume continues from it. "
+            "Checked after every optimizer step."
+        ),
     )
     parser.add_argument(
         "--init-checkpoint",
