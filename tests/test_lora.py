@@ -6,10 +6,12 @@ module that is renamed or added drops out of a preset silently otherwise.
 """
 
 import hashlib
+import json
 import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
@@ -217,6 +219,49 @@ def save_adapter(path, model, base_path, **lora_settings):
         for name, value in adapter.state_dict().items()
         if "modules_to_save" in name
     }
+
+
+class AdapterPublicationTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(2)
+        torch.manual_seed(17)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "checkpoint_0000001"
+
+    def listed_sizes(self):
+        marker = json.loads((self.path / "complete.json").read_text(encoding="utf-8"))
+        sizes = {
+            item.relative_to(self.path).as_posix(): item.stat().st_size
+            for item in self.path.rglob("*")
+            if item.is_file() and item.name != "complete.json"
+        }
+        self.assertEqual(marker, {"files": sizes, "step": 1})
+        return sizes
+
+    def test_complete_json_lists_every_file_of_the_adapter(self):
+        save_adapter(self.path, tiny_model(), self.root / "base.pt")
+        self.assertLessEqual(
+            {"adapter_config.json", "adapter_model.safetensors", "config.json", "trainer_state.pt"},
+            set(self.listed_sizes()),
+        )
+
+    def test_a_save_that_fails_midway_keeps_the_previous_adapter(self):
+        save_adapter(self.path, tiny_model(), self.root / "base.pt")
+        before = {item.name: item.read_bytes() for item in self.path.iterdir()}
+
+        def fail_midway(payload, target):
+            Path(target).write_bytes(b"half")
+            raise OSError("disk full")
+
+        with patch("torch.save", fail_midway), self.assertRaisesRegex(OSError, "disk full"):
+            save_adapter(self.path, tiny_model(), self.root / "base.pt")
+        self.assertEqual({item.name: item.read_bytes() for item in self.path.iterdir()}, before)
+        self.assertEqual([item.name for item in self.root.iterdir()], [self.path.name])
+        save_adapter(self.path, tiny_model(), self.root / "base.pt")
+        self.listed_sizes()
+        self.assertEqual([item.name for item in self.root.iterdir()], [self.path.name])
 
 
 class LoraPresetTests(unittest.TestCase):

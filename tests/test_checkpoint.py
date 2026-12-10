@@ -23,7 +23,13 @@ from irodori_tts.checkpoint import (
 from irodori_tts.config import ModelConfig, SamplingConfig, TrainConfig
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
 from irodori_tts.initialization import load_base_checkpoint
-from irodori_tts.training.checkpoints import save_checkpoint
+from irodori_tts.training.checkpoints import (
+    CheckpointRetention,
+    list_best_val_loss_checkpoints,
+    list_periodic_checkpoints,
+    recover_checkpoint,
+    save_checkpoint,
+)
 from tests.support import tiny_config
 
 
@@ -160,6 +166,72 @@ class CheckpointFormatTests(unittest.TestCase):
         self.assertEqual(loaded.train_config["sampling"], asdict(train_cfg.sampling))
         exported = build_export_config(ModelConfig(), loaded.train_config)
         self.assertEqual(exported["sampling"], asdict(train_cfg.sampling))
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.model = torch.nn.Linear(2, 2)
+
+    def save(self, path, step):
+        optimizer = torch.optim.AdamW(self.model.parameters())
+        save_checkpoint(path, self.model, optimizer, None, step, ModelConfig(), TrainConfig())
+
+    def step_of(self, path):
+        return torch.load(path, map_location="cpu", weights_only=True)["step"]
+
+    def test_a_save_that_fails_midway_keeps_the_previous_checkpoint(self):
+        path = self.root / "checkpoint_final.pt"
+        self.save(path, 1)
+
+        def fail_midway(payload, target):
+            Path(target).write_bytes(b"half")
+            raise OSError("disk full")
+
+        with patch("torch.save", fail_midway), self.assertRaisesRegex(OSError, "disk full"):
+            self.save(path, 2)
+        self.assertEqual(self.step_of(path), 1)
+        self.assertEqual([item.name for item in self.root.iterdir()], [path.name])
+        # What a killed process leaves behind does not get in the way of the next save.
+        path.with_name(path.name + ".partial").write_bytes(b"half")
+        self.save(path, 3)
+        self.assertEqual(self.step_of(path), 3)
+        self.assertEqual([item.name for item in self.root.iterdir()], [path.name])
+
+    def test_retention_ignores_unfinished_and_replaced_copies(self):
+        names = [
+            "checkpoint_0000002.pt.partial",
+            "checkpoint_0000003.partial",
+            "checkpoint_0000004.previous",
+            "checkpoint_best_val_loss_0000002_0.500000.partial",
+            "checkpoint_best_val_loss_0000003_0.400000.pt.partial",
+            "checkpoint_best_val_loss_0000004_0.300000.previous",
+        ]
+        for name in names:
+            (self.root / name).mkdir()
+        self.save(self.root / "checkpoint_0000001.pt", 1)
+        self.assertEqual([step for step, _ in list_periodic_checkpoints(self.root)], [1])
+        self.assertEqual(list_best_val_loss_checkpoints(self.root), [])
+        retention = CheckpointRetention(
+            self.root, TrainConfig(checkpoint_best_n=1), has_validation=True, is_main_process=True
+        )
+        retention.prune_periodic()
+        self.assertTrue((self.root / "checkpoint_0000001.pt").is_file())
+
+    def test_a_replaced_directory_is_recovered_only_when_the_target_is_missing(self):
+        previous = self.root / "checkpoint_final.previous"
+        previous.mkdir()
+        (previous / "complete.json").write_text("{}")
+        target = self.root / "checkpoint_final"
+        self.assertEqual(recover_checkpoint(target), target)
+        self.assertTrue((target / "complete.json").is_file())
+        self.assertFalse(previous.exists())
+        previous.mkdir()
+        (previous / "complete.json").write_text('{"step": 0}')
+        recover_checkpoint(target)
+        self.assertEqual((target / "complete.json").read_text(), "{}")
 
 
 class ModelCompatibilityTests(unittest.TestCase):

@@ -5,11 +5,19 @@ A run saves one of three forms, chosen by the config:
 - full training: one ``.pt`` file with model, optimizer and scheduler state;
 - LoRA: an adapter directory (PEFT files, config, trainer state);
 - Speaker Inversion: the learned embedding alone, as ``.speaker.safetensors``.
+
+A checkpoint is written under ``<name>.partial``, flushed to disk and renamed into place,
+so ``<name>`` is never a half-written checkpoint. An adapter directory additionally holds
+``complete.json``, which lists the size of each of its files and the step. A directory
+cannot be renamed over another one: the checkpoint being replaced is first moved to
+``<name>.previous``, which :func:`recover_checkpoint` moves back if the run died before the
+new one took its place.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections.abc import Callable
@@ -39,6 +47,9 @@ CHECKPOINT_BEST_VAL_LOSS_RE = re.compile(
 )
 DATALOADER_STATE_KEY = "dataloader_state"
 RUNTIME_STATE_KEY = "runtime_state"
+CHECKPOINT_COMPLETE_NAME = "complete.json"
+PARTIAL_SUFFIX = ".partial"
+PREVIOUS_SUFFIX = ".previous"
 
 
 def save_checkpoint(
@@ -62,36 +73,43 @@ def save_checkpoint(
     """
     path = Path(path)
     if train_cfg.speaker_inversion_enabled:
-        save_speaker_inversion_checkpoint(path, model=model)
+        # The embedding writer requires the ``.speaker.safetensors`` suffix, so the file
+        # keeps its name inside a staging directory.
+        _publish_file(
+            path,
+            lambda staged: save_speaker_inversion_checkpoint(staged, model=model),
+            staging_directory=True,
+        )
         return
 
     if train_config_uses_lora(train_cfg):
-        if path.exists():
-            _safe_unlink(path)
-        path.mkdir(parents=True, exist_ok=True)
         if not hasattr(model, "save_pretrained"):
             raise RuntimeError(
                 "LoRA checkpoint saving requires a PEFT model with save_pretrained()."
             )
-        model.save_pretrained(path)
-        dump_configs(path / "config.json", model_cfg, train_cfg)
-        (path / LORA_METADATA_NAME).write_text(
-            json.dumps({"base_init": base_init}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        torch.save(
-            {
-                "step": step,
-                "optimizer": optimizer.state_dict(),
-                "scheduler": None if scheduler is None else scheduler.state_dict(),
-                "model_config": asdict(model_cfg),
-                "train_config": asdict(train_cfg),
-                "base_init": base_init,
-                DATALOADER_STATE_KEY: dataloader_state,
-                RUNTIME_STATE_KEY: runtime_state,
-            },
-            path / LORA_TRAINER_STATE_NAME,
-        )
+
+        def write_adapter(directory: Path) -> None:
+            model.save_pretrained(directory)
+            dump_configs(directory / "config.json", model_cfg, train_cfg)
+            (directory / LORA_METADATA_NAME).write_text(
+                json.dumps({"base_init": base_init}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            torch.save(
+                {
+                    "step": step,
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": None if scheduler is None else scheduler.state_dict(),
+                    "model_config": asdict(model_cfg),
+                    "train_config": asdict(train_cfg),
+                    "base_init": base_init,
+                    DATALOADER_STATE_KEY: dataloader_state,
+                    RUNTIME_STATE_KEY: runtime_state,
+                },
+                directory / LORA_TRAINER_STATE_NAME,
+            )
+
+        _publish_directory(path, write_adapter, step=step)
         return
 
     text_encoder_config = None
@@ -101,21 +119,88 @@ def save_checkpoint(
         if isinstance(raw_config, dict):
             text_encoder_config = dict(raw_config)
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "step": step,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": None if scheduler is None else scheduler.state_dict(),
-            "model_config": asdict(model_cfg),
-            "train_config": asdict(train_cfg),
-            "text_encoder_config": text_encoder_config,
-            DATALOADER_STATE_KEY: dataloader_state,
-            RUNTIME_STATE_KEY: runtime_state,
-        },
+    _publish_file(
         path,
+        lambda staged: torch.save(
+            {
+                "step": step,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": None if scheduler is None else scheduler.state_dict(),
+                "model_config": asdict(model_cfg),
+                "train_config": asdict(train_cfg),
+                "text_encoder_config": text_encoder_config,
+                DATALOADER_STATE_KEY: dataloader_state,
+                RUNTIME_STATE_KEY: runtime_state,
+            },
+            staged,
+        ),
     )
+
+
+def recover_checkpoint(path: str | Path) -> Path:
+    """Return ``path``, first moving ``<path>.previous`` back if a save that was replacing
+    ``path`` stopped before the new checkpoint took its place."""
+    path = Path(path)
+    previous = path.with_name(path.name + PREVIOUS_SUFFIX)
+    if not path.exists() and (previous / CHECKPOINT_COMPLETE_NAME).is_file():
+        os.replace(previous, path)
+    return path
+
+
+def _fsync(path: Path) -> None:
+    with path.open("rb+") as stream:
+        os.fsync(stream.fileno())
+
+
+def _publish_file(
+    target: Path, write: Callable[[Path], None], *, staging_directory: bool = False
+) -> None:
+    """Write a file through ``write(path)`` and atomically put it at ``target``."""
+    stage = target.with_name(target.name + PARTIAL_SUFFIX)
+    _safe_unlink(stage)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        staged = stage
+        if staging_directory:
+            stage.mkdir()
+            staged = stage / target.name
+        write(staged)
+        _fsync(staged)
+        os.replace(staged, target)
+    finally:
+        _safe_unlink(stage)
+
+
+def _publish_directory(target: Path, write: Callable[[Path], None], *, step: int) -> None:
+    """Fill a directory through ``write(path)``, mark it complete and put it at ``target``."""
+    # An earlier interrupted save may have left the only copy under the previous name.
+    recover_checkpoint(target)
+    stage = target.with_name(target.name + PARTIAL_SUFFIX)
+    previous = target.with_name(target.name + PREVIOUS_SUFFIX)
+    _safe_unlink(stage)
+    stage.mkdir(parents=True)
+    try:
+        write(stage)
+        files = sorted(item for item in stage.rglob("*") if item.is_file())
+        for item in files:
+            _fsync(item)
+        marker = stage / CHECKPOINT_COMPLETE_NAME
+        sizes = {item.relative_to(stage).as_posix(): item.stat().st_size for item in files}
+        marker.write_text(json.dumps({"files": sizes, "step": step}), encoding="utf-8")
+        _fsync(marker)
+        _safe_unlink(previous)
+        if target.exists():
+            os.replace(target, previous)
+        try:
+            os.replace(stage, target)
+        except BaseException:
+            recover_checkpoint(target)
+            raise
+    finally:
+        _safe_unlink(stage)
+    # The new checkpoint is in place; a file still held open elsewhere must not fail the run.
+    shutil.rmtree(previous, ignore_errors=True)
 
 
 def runtime_state_for_checkpoint(
@@ -149,6 +234,12 @@ def _safe_unlink(path: Path) -> None:
         return
 
 
+def _delete_checkpoint(path: Path) -> None:
+    """Delete a checkpoint together with what an interrupted save of it left behind."""
+    for suffix in (PREVIOUS_SUFFIX, PARTIAL_SUFFIX, ""):
+        _safe_unlink(path.with_name(path.name + suffix))
+
+
 def list_periodic_checkpoints(output_dir: Path) -> list[tuple[int, Path]]:
     """``(step, path)`` of the periodic checkpoints in ``output_dir``, newest first."""
     checkpoints: list[tuple[int, Path]] = []
@@ -167,7 +258,7 @@ def enforce_periodic_checkpoint_limit(output_dir: Path, keep_count: int) -> None
         return
     checkpoints = list_periodic_checkpoints(output_dir)
     for _, stale_path in checkpoints[keep_count:]:
-        _safe_unlink(stale_path)
+        _delete_checkpoint(stale_path)
 
 
 def list_best_val_loss_checkpoints(output_dir: Path) -> list[tuple[float, int, Path]]:
@@ -195,7 +286,7 @@ def prune_best_val_loss_checkpoints(
     checkpoints = sorted(checkpoints, key=lambda item: (item[0], item[1]))
     while len(checkpoints) > keep_best_n:
         _, _, stale_path = checkpoints.pop()
-        _safe_unlink(stale_path)
+        _delete_checkpoint(stale_path)
     return checkpoints
 
 
@@ -287,9 +378,10 @@ class CheckpointRetention:
 
         # A checkpoint already saved for this step is replaced, not ranked against itself.
         kept: list[tuple[float, int, Path]] = []
+        replaced: list[Path] = []
         for score, saved_step, path in checkpoints:
             if saved_step == step:
-                _safe_unlink(path)
+                replaced.append(path)
                 continue
             kept.append((score, saved_step, path))
 
@@ -297,6 +389,10 @@ class CheckpointRetention:
             self.output_dir, step=step, val_loss=val_loss, train_cfg=self.train_cfg
         )
         save(path)
+        # Deleted only now, so that this step has a checkpoint on disk at every moment.
+        for stale_path in replaced:
+            if stale_path != path:
+                _delete_checkpoint(stale_path)
         kept.append((float(val_loss), int(step), path))
         self.best = prune_best_val_loss_checkpoints(kept, self.best_n)
         return path

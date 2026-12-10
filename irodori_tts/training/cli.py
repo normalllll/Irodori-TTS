@@ -28,6 +28,7 @@ from irodori_tts.lora import (
     LORA_TRAIN_CONFIG_FIELDS,
     LORA_TRAINER_STATE_NAME,
 )
+from irodori_tts.training.checkpoints import recover_checkpoint
 
 TRAIN_MODES = {"rf", "duration_only", "meanflow_distill"}
 WANDB_MODES = {"online", "offline", "disabled"}
@@ -383,6 +384,7 @@ class RunConfig:
 
 def _read_resume_checkpoint(path: Path) -> ResumeCheckpoint:
     """Load a ``.pt`` training checkpoint, or the trainer state of a LoRA adapter directory."""
+    path = recover_checkpoint(path)
     payload = load_torch_payload(path / LORA_TRAINER_STATE_NAME if path.is_dir() else path)
     model_config = payload.get("model_config")
     train_config = payload.get("train_config")

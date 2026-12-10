@@ -226,6 +226,12 @@ In `--output-dir`:
 | `checkpoint_best_val_loss_<step>_<loss>.pt` | Best checkpoints by validation loss, when retention is enabled. |
 | `checkpoint_final.pt` | Written when `max_steps` is reached. |
 
+A checkpoint is written under `<name>.partial` and renamed when it is complete, so a run that
+dies while saving leaves the previous checkpoint of that name intact. A LoRA checkpoint
+directory holds `complete.json`, which lists its files with their sizes and the step. If a run
+dies while one directory replaces another, the old one is left as `<name>.previous` and
+`--resume <name>` moves it back.
+
 **Give every new run its own `--output-dir`.** An existing directory is not refused: files
 of the same name are overwritten, and checkpoint retention counts, and may delete, the
 checkpoints that are already in it. Reuse a directory only together with `--resume`.
